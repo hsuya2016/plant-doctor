@@ -8,6 +8,7 @@ while KEEPING the text inside them, and moves text that leaked into the wrong se
 from __future__ import annotations
 
 import base64
+import html as _html
 import io
 import json
 import re
@@ -16,6 +17,7 @@ import anthropic
 from PIL import Image
 
 DEFAULT_MODEL = "claude-sonnet-5-5"
+BUILD = "build 6 · tag-safe"
 
 SYSTEM_PROMPT = """You are "Plant Doctor", a warm, practical plant-care expert who explains things to home
 gardeners in plain, friendly language (no jargon without a quick explanation).
@@ -97,15 +99,28 @@ URGENCY: none, low, medium or high"""
 # Any markup tag: <item>, </item>, <parameter name="0">, </why_is_it_struggling>, <frequency>, <invoke ...> ...
 # Requires a letter or "/" right after "<", so "<2 cm" or "a < b" are left alone.
 TAG_RE = re.compile(r"</?[A-Za-z_][\w:.-]*(?:\s[^<>]*)?/?>")
-FIELD_MARKER_RE = re.compile(r'<parameter\s+name\s*=\s*"([^"]*)"\s*>')
+FIELD_MARKER_RE = re.compile(r"""<parameter\s+name\s*=\s*["']([^"']*)["']\s*>?""")
 BULLET_RE = re.compile(r"^\s*(?:[-•*·]+|\d+[.)])\s+")
+
+
+# Leftovers the main pattern can miss: tags that never close ('<parameter name="0"' at the end of a line),
+# and the same words written as HTML entities ('&lt;item&gt;').
+LOOSE_TAG_RE = re.compile(r"<\s*/?\s*(?:parameter|item|invoke|function_calls|frequency|antml)\b[^<>\n]*>?", re.I)
+
+
+def _untag(t: str, repl: str) -> str:
+    if "&lt;" in t or "&gt;" in t or "&quot;" in t:
+        t = _html.unescape(t)
+    t = TAG_RE.sub(repl, t)
+    t = LOOSE_TAG_RE.sub(repl, t)
+    return t.replace("__placeholder__", " ")
 
 
 def strip_tags(text) -> str:
     """Remove every markup tag but keep the words; tidy whitespace."""
     if text is None:
         return ""
-    t = TAG_RE.sub(" ", str(text)).replace("__placeholder__", " ")
+    t = _untag(str(text), " ")
     t = re.sub(r"[ \t]+", " ", t)
     t = re.sub(r"\s*\n\s*", "\n", t).strip()
     return t.strip('"').strip()
@@ -115,7 +130,7 @@ def to_items(text) -> list[str]:
     """Split text into bullet items. Tags such as <item> or <parameter name="0"> act as separators."""
     if text is None:
         return []
-    t = TAG_RE.sub("\n", str(text))
+    t = _untag(str(text), "\n")
     items = []
     for line in t.splitlines():
         line = BULLET_RE.sub("", line).strip().strip('"').strip()
@@ -133,8 +148,8 @@ def _redistribute(r: dict) -> dict:
         parts = FIELD_MARKER_RE.split(v)  # [before, name1, after1, name2, after2, ...]
         keep = [parts[0]]
         for name, chunk in zip(parts[1::2], parts[2::2]):
-            if name in ALL_FIELDS and name != "watering":
-                moved.setdefault(name, []).append(chunk)
+            if name in ALL_FIELDS:
+                moved.setdefault(name, []).append(re.split(r"</parameter\s*>", chunk)[0])
             else:  # "0", "1", "__placeholder__" ... just a separator
                 keep.append("\n" + chunk)
         return "".join(keep)
@@ -172,6 +187,24 @@ def _redistribute(r: dict) -> dict:
     return r
 
 
+def _maybe_json(v):
+    """'["a", "b"]' -> ['a', 'b'];  '{"frequency": ...}' -> dict;  lists are checked item by item."""
+    if isinstance(v, list):
+        out = []
+        for x in v:
+            y = _maybe_json(x)
+            out.extend(y if isinstance(y, list) else [y])
+        return out
+    if isinstance(v, str):
+        t = _untag(v, " ").strip()
+        if t[:1] in "{[" and t[-1:] in "}]":
+            try:
+                return json.loads(t, strict=False)
+            except json.JSONDecodeError:
+                return v
+    return v
+
+
 def _deep_strip(v):
     if isinstance(v, str):
         return strip_tags(v)
@@ -195,12 +228,10 @@ def normalize_report(r: dict) -> dict:
     """Return a clean report: every field present, right type, no markup anywhere."""
     r = dict(r or {})
     for k, v in list(r.items()):  # JSON-in-a-string
-        if isinstance(v, str) and v.strip()[:1] in "{[":
-            try:
-                r[k] = json.loads(v, strict=False)
-            except json.JSONDecodeError:
-                pass
+        r[k] = _maybe_json(v)
     r = _redistribute(r)
+    for k, v in list(r.items()):  # data blocks that were wrapped inside tags
+        r[k] = _maybe_json(v)
 
     out: dict = {}
     w = r.get("watering")
@@ -269,15 +300,19 @@ def parse_labelled(text: str) -> dict | None:
     return data if (data.get("plant_name") or data.get("condition_summary") or data.get("diagnosis")) else None
 
 
+def _looks_like_report(d) -> bool:
+    return isinstance(d, dict) and any(d.get(k) for k in ("plant_name", "condition_summary", "diagnosis"))
+
+
 def parse_json_report(text: str) -> dict | None:
     t = re.sub(r"^```(?:json)?|```$", "", (text or "").strip(), flags=re.M).strip()
     start, end = t.find("{"), t.rfind("}")
     if start != -1 and end > start:
         try:
             data = json.loads(t[start:end + 1], strict=False)
-            return data if isinstance(data, dict) else None
         except json.JSONDecodeError:
             return None
+        return data if _looks_like_report(data) else None  # ignore small inner blocks like {"frequency": ...}
     return None
 
 
@@ -287,7 +322,7 @@ def _from_tagged_text(text: str) -> dict | None:
         return None
     data = _redistribute({"_": "<parameter name=\"_\">" + text})
     data.pop("_", None)
-    return data if (data.get("plant_name") or data.get("condition_summary")) else None
+    return data if _looks_like_report(data) else None
 
 
 def parse_report(text: str) -> dict | None:
