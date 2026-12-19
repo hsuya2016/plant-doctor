@@ -163,15 +163,18 @@ with right:
 
     t1, t2, t3, t4 = st.tabs(["🌱 About", "💧 Watering & care", "🩺 Condition", "💊 Treatment"])
     with t1:
-        st.write(report.get("about_the_plant", ""))
+        st.write(report.get("about_the_plant") or "No description available.")
         if report.get("light_and_environment"):
             st.markdown("**☀️ Light & environment**")
             st.write(report["light_and_environment"])
     with t2:
         w = report.get("watering", {}) or {}
-        st.markdown(f'<div class="card"><b>⏰ When to water</b><br>{w.get("frequency", "–")}</div>', unsafe_allow_html=True)
-        st.markdown(f'<div class="card"><b>👆 How to check</b><br>{w.get("how_to_check", "–")}</div>', unsafe_allow_html=True)
-        st.markdown(f'<div class="card"><b>🚿 How much & how</b><br>{w.get("amount_and_method", "–")}</div>', unsafe_allow_html=True)
+        if not isinstance(w, dict):
+            w = {"frequency": str(w)}
+        for icon_title, key in (("⏰ When to water", "frequency"), ("👆 How to check", "how_to_check"),
+                                ("🚿 How much & how", "amount_and_method")):
+            if w.get(key):
+                st.markdown(f'<div class="card"><b>{icon_title}</b><br>{w[key]}</div>', unsafe_allow_html=True)
         c1, c2 = st.columns(2)
         if w.get("overwatering_signs"):
             c1.markdown(f"**Too much water looks like:**  \n{w['overwatering_signs']}")
