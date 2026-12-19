@@ -14,7 +14,7 @@ import streamlit as st
 from PIL import Image
 
 from core.classifier import PlantClassifier, model_available
-from core.explainer import DEFAULT_MODEL, PlantExplainer
+from core.explainer import BUILD, DEFAULT_MODEL, PlantExplainer, normalize_report
 
 st.set_page_config(page_title="Plant Doctor", page_icon="🌿", layout="wide")
 
@@ -81,6 +81,7 @@ with st.sidebar:
     climate = st.text_input("City / climate", placeholder="e.g. Bengaluru, warm & humid")
     watering_now = st.text_input("How often do you water now?", placeholder="e.g. every 2 days")
     notes = st.text_area("Anything else you noticed?", placeholder="e.g. leaves yellowing from the bottom for a week")
+    st.caption(f"Plant Doctor · {BUILD}")
 
 context = {"Location": location, "City / climate": climate, "Current watering": watering_now, "Owner's notes": notes}
 
@@ -129,6 +130,8 @@ if analyse:
     st.session_state.update(preds=preds, report=report, chat=[])
 
 report, preds = st.session_state.get("report"), st.session_state.get("preds")
+if report:
+    report = normalize_report(report)  # clean again right before display (also cleans any older saved result)
 if not report:
     with right:
         st.info("Press **Analyse plant** to start.")
