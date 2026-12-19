@@ -5,6 +5,7 @@ Run:  streamlit run app.py
 from __future__ import annotations
 
 import hashlib
+import html
 import io
 import os
 from datetime import datetime
@@ -139,14 +140,14 @@ status_label = {"healthy": "🌱 Healthy", "mild": "🟡 Mild issue", "moderate"
                 "severe": "🔴 Severe", "unknown": "❔ Unclear"}.get(status, status)
 
 with left:
-    if preds:
+    if preds and report.get("is_plant", True):
         st.markdown("##### 🧠 CNN detection")
         for p in preds:
-            st.markdown(f"<span class='muted'>{p['plant']} — {p['condition']}</span>", unsafe_allow_html=True)
+            st.markdown(f"<span class='muted'>{html.escape(p['plant'])} — {html.escape(p['condition'])}</span>", unsafe_allow_html=True)
             st.progress(min(max(p["confidence"], 0.0), 1.0), text=f"{p['confidence']*100:.1f}%")
         if report.get("cnn_comment"):
             st.caption(("✅ " if report.get("agrees_with_cnn") else "⚠️ ") + report["cnn_comment"])
-    else:
+    elif not preds:
         st.caption("Identified with Claude vision (no CNN model loaded).")
 
 with right:
@@ -155,9 +156,9 @@ with right:
         st.stop()
     st.markdown(f"## {report.get('plant_name', 'Your plant')}")
     if report.get("scientific_name"):
-        st.markdown(f"<span class='muted'><i>{report['scientific_name']}</i> · identification confidence: "
-                    f"{report.get('identification_confidence', '–')}</span>", unsafe_allow_html=True)
-    st.markdown(f"<span class='badge b-{status}'>{status_label}</span> &nbsp; <b>{report.get('diagnosis', '')}</b>",
+        st.markdown(f"<span class='muted'><i>{html.escape(report['scientific_name'])}</i> · identification confidence: "
+                    f"{html.escape(report.get('identification_confidence') or '–')}</span>", unsafe_allow_html=True)
+    st.markdown(f"<span class='badge b-{status}'>{status_label}</span> &nbsp; <b>{html.escape(report.get('diagnosis') or '')}</b>",
                 unsafe_allow_html=True)
     st.write("")
 
@@ -174,7 +175,7 @@ with right:
         for icon_title, key in (("⏰ When to water", "frequency"), ("👆 How to check", "how_to_check"),
                                 ("🚿 How much & how", "amount_and_method")):
             if w.get(key):
-                st.markdown(f'<div class="card"><b>{icon_title}</b><br>{w[key]}</div>', unsafe_allow_html=True)
+                st.markdown(f'<div class="card"><b>{icon_title}</b><br>{html.escape(w[key])}</div>', unsafe_allow_html=True)
         c1, c2 = st.columns(2)
         if w.get("overwatering_signs"):
             c1.markdown(f"**Too much water looks like:**  \n{w['overwatering_signs']}")
