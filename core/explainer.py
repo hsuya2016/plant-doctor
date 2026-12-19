@@ -73,6 +73,7 @@ REPORT_TOOL = {
 }
 
 
+WATERING_KEYS = ["frequency", "how_to_check", "amount_and_method", "overwatering_signs", "underwatering_signs"]
 LIST_FIELDS = ["why_is_it_struggling", "treatment_steps", "organic_options", "chemical_options", "prevention_tips"]
 STATUSES = {"healthy", "mild", "moderate", "severe", "unknown"}
 URGENCIES = {"none", "low", "medium", "high"}
@@ -87,54 +88,116 @@ def _maybe_json(v):
     return v
 
 
+def _from_tagged_text(text: str) -> dict | None:
+    """Rebuild a report when the model answers with <parameter name="..."> tags instead of JSON."""
+    if "<parameter name=" not in text:
+        return None
+    names = ["is_plant", "plant_name", "scientific_name", "identification_confidence", "agrees_with_cnn", "cnn_comment",
+             "about_the_plant", "light_and_environment", "health_status", "diagnosis", "condition_summary",
+             "recovery_outlook", "urgency", *LIST_FIELDS]
+    data = {n: _section(text, n) for n in names}
+    data["watering"] = {k: _section(text, k) for k in WATERING_KEYS}
+    data = {k: v for k, v in data.items() if v}
+    return data if data.get("plant_name") or data.get("condition_summary") else None
+
+
 def parse_json_report(text: str) -> dict | None:
-    text = re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.M).strip()
+    text = (text or "").strip()
+    text = re.sub(r"^```(?:json)?|```$", "", text, flags=re.M).strip()
     start, end = text.find("{"), text.rfind("}")
-    if start == -1 or end <= start:
-        return None
-    try:
-        data = json.loads(text[start:end + 1])
-    except json.JSONDecodeError:
-        return None
-    return data if isinstance(data, dict) else None
+    if start != -1 and end > start:
+        try:
+            data = json.loads(text[start:end + 1], strict=False)  # strict=False tolerates raw newlines in strings
+            if isinstance(data, dict):
+                return data
+        except json.JSONDecodeError:
+            pass
+    return _from_tagged_text(text)
 
 
-def _clean(x) -> str:
+TAG_RE = re.compile(r"</?[A-Za-z_][\w-]*(?:\s[^>]*)?>")
+
+
+def _strip_tags(x: str) -> str:
+    return TAG_RE.sub("", x).replace("__placeholder__", "").strip().strip('"').strip()
+
+
+def _own_part(text: str, field: str | None = None) -> str:
+    """Cut off anything that leaked in from the next field (e.g. '<parameter name=\"treatment_steps\">')."""
+    cuts = [i for i in (text.find("<parameter name="), text.find(f"</{field}>") if field else -1) if i != -1]
+    return text[: min(cuts)] if cuts else text
+
+
+def _clean(x, field: str | None = None) -> str:
     x = "" if x is None else str(x)
-    return "" if ("<parameter" in x or "__placeholder__" in x) else x.strip()
+    return _strip_tags(_own_part(x, field))
+
+
+def _section(combined: str, name: str) -> str:
+    m = re.search(r'<parameter name="' + re.escape(name) + r'">(.*?)(?=</parameter>|<parameter name=|</invoke>|\Z)', combined, re.S)
+    return m.group(1) if m else ""
+
+
+def _items(text: str) -> list[str]:
+    found = re.findall(r"<item>(.*?)</item>", text, re.S)
+    if not found:
+        found = [ln.strip(" -•*\t0123456789.)") for ln in text.splitlines()]
+    return [c for c in (_strip_tags(f) for f in found) if c]
+
+
+def _all_strings(v) -> list[str]:
+    if isinstance(v, dict):
+        return [s for x in v.values() for s in _all_strings(x)]
+    if isinstance(v, list):
+        return [s for x in v for s in _all_strings(x)]
+    return [v] if isinstance(v, str) else []
 
 
 def normalize_report(r: dict) -> dict:
-    """Make the report safe to display whatever shape the model returned it in."""
+    """Make the report safe and clean to display whatever shape the model returned it in."""
     r = {k: _maybe_json(v) for k, v in (r or {}).items()}
+    combined = "\n".join(_all_strings(r))
+    garbled = "<parameter" in combined or "<item>" in combined
+
     w = r.get("watering")
     if not isinstance(w, dict):
-        r["watering"] = {"frequency": str(w) if w else "Not available", "how_to_check": "", "amount_and_method": ""}
-    else:
-        r["watering"] = {k: _clean(v) for k, v in w.items()}
+        w = {"frequency": str(w) if w else ""}
+    sub = {}
+    for k in WATERING_KEYS:
+        val = _clean(w.get(k), k)
+        if not val and garbled:
+            val = _strip_tags(_section(combined, k))
+        sub[k] = val
+    r["watering"] = sub
+
     for f in LIST_FIELDS:
         v = r.get(f)
         if v is None:
-            r[f] = []
+            v = []
         elif isinstance(v, str):
-            r[f] = [ln.strip(" -•*\t0123456789.)") for ln in v.splitlines() if ln.strip(" -•*\t")] or [v]
+            v = [v]
         elif not isinstance(v, list):
-            r[f] = [str(v)]
-        else:
-            r[f] = [str(x) for x in v]
-        r[f] = [c for c in (_clean(x) for x in r[f]) if c]
+            v = [str(v)]
+        joined = _own_part("\n".join(str(x) for x in v), f)
+        vals = _items(joined)
+        if not vals and garbled:
+            vals = _items(_section(combined, f))
+        r[f] = vals
+
     for f in ("is_plant", "agrees_with_cnn"):
         if isinstance(r.get(f), str):
             r[f] = r[f].strip().lower() != "false"
     r.setdefault("is_plant", True)
-    st = str(r.get("health_status", "unknown")).lower()
+    st = _clean(r.get("health_status", "unknown")).lower()
     r["health_status"] = st if st in STATUSES else "unknown"
-    ug = str(r.get("urgency", "low")).lower()
+    ug = _clean(r.get("urgency", "low")).lower()
     r["urgency"] = ug if ug in URGENCIES else "low"
     for f in ("plant_name", "scientific_name", "about_the_plant", "light_and_environment", "diagnosis",
               "condition_summary", "recovery_outlook", "cnn_comment", "identification_confidence"):
-        if r.get(f) is not None:
-            r[f] = _clean(r[f])
+        val = _clean(r.get(f), f)
+        if not val and garbled:
+            val = _strip_tags(_section(combined, f))
+        r[f] = val
     return r
 
 
@@ -189,6 +252,7 @@ def build_user_prompt(cnn_preds: list[dict] | None, context: dict) -> str:
         lines += [f"- {k}: {v}" for k, v in ctx.items()]
     lines.append("\nAnalyse the photo and reply with ONLY a valid JSON object with exactly these keys "
                  "(fill every field with real content; lists must be JSON arrays of plain strings; "
+                 "never use XML, HTML or <item>/<parameter> tags; "
                  "if the plant is healthy, use treatment_steps for simple care actions):\n" + JSON_TEMPLATE)
     return "\n".join(lines)
 
