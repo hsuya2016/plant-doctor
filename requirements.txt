@@ -1,0 +1,5 @@
+streamlit>=1.40
+anthropic>=0.40
+torch>=2.2
+torchvision>=0.17
+pillow>=10.0
