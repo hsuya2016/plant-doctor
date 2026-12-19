@@ -28,7 +28,7 @@ Rules:
 - Prefer the least-toxic treatments first (pruning, airflow, watering changes, neem/soap), then mention
   chemical options with a reminder to follow the label.
 - If the image is not a plant, set is_plant=false and keep other fields short.
-Always respond by calling the plant_report tool."""
+Respond ONLY with the JSON report described by the user message — no prose before or after it."""
 
 REPORT_TOOL = {
     "name": "plant_report",
@@ -87,6 +87,23 @@ def _maybe_json(v):
     return v
 
 
+def parse_json_report(text: str) -> dict | None:
+    text = re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.M).strip()
+    start, end = text.find("{"), text.rfind("}")
+    if start == -1 or end <= start:
+        return None
+    try:
+        data = json.loads(text[start:end + 1])
+    except json.JSONDecodeError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _clean(x) -> str:
+    x = "" if x is None else str(x)
+    return "" if ("<parameter" in x or "__placeholder__" in x) else x.strip()
+
+
 def normalize_report(r: dict) -> dict:
     """Make the report safe to display whatever shape the model returned it in."""
     r = {k: _maybe_json(v) for k, v in (r or {}).items()}
@@ -94,7 +111,7 @@ def normalize_report(r: dict) -> dict:
     if not isinstance(w, dict):
         r["watering"] = {"frequency": str(w) if w else "Not available", "how_to_check": "", "amount_and_method": ""}
     else:
-        r["watering"] = {k: ("" if v is None else str(v)) for k, v in w.items()}
+        r["watering"] = {k: _clean(v) for k, v in w.items()}
     for f in LIST_FIELDS:
         v = r.get(f)
         if v is None:
@@ -105,6 +122,7 @@ def normalize_report(r: dict) -> dict:
             r[f] = [str(v)]
         else:
             r[f] = [str(x) for x in v]
+        r[f] = [c for c in (_clean(x) for x in r[f]) if c]
     for f in ("is_plant", "agrees_with_cnn"):
         if isinstance(r.get(f), str):
             r[f] = r[f].strip().lower() != "false"
@@ -115,8 +133,8 @@ def normalize_report(r: dict) -> dict:
     r["urgency"] = ug if ug in URGENCIES else "low"
     for f in ("plant_name", "scientific_name", "about_the_plant", "light_and_environment", "diagnosis",
               "condition_summary", "recovery_outlook", "cnn_comment", "identification_confidence"):
-        if r.get(f) is not None and not isinstance(r[f], str):
-            r[f] = str(r[f])
+        if r.get(f) is not None:
+            r[f] = _clean(r[f])
     return r
 
 
@@ -126,6 +144,35 @@ def image_to_b64(img: Image.Image, max_side: int = 1024) -> str:
     buf = io.BytesIO()
     img.save(buf, format="JPEG", quality=88)
     return base64.standard_b64encode(buf.getvalue()).decode()
+
+
+JSON_TEMPLATE = """{
+  "is_plant": true,
+  "plant_name": "common name",
+  "scientific_name": "Latin name",
+  "identification_confidence": "high | medium | low",
+  "agrees_with_cnn": true,
+  "cnn_comment": "one friendly sentence comparing the CNN result with what you see (or empty)",
+  "about_the_plant": "2-4 friendly sentences",
+  "watering": {
+    "frequency": "how often, with numbers",
+    "how_to_check": "how to tell it needs water",
+    "amount_and_method": "how much and how to water",
+    "overwatering_signs": "...",
+    "underwatering_signs": "..."
+  },
+  "light_and_environment": "light, temperature, humidity, soil",
+  "health_status": "healthy | mild | moderate | severe | unknown",
+  "diagnosis": "disease/problem name, or Healthy",
+  "condition_summary": "2-3 sentences on what is visible and what it means",
+  "why_is_it_struggling": ["most likely cause", "next cause"],
+  "treatment_steps": ["step 1", "step 2", "step 3"],
+  "organic_options": ["..."],
+  "chemical_options": ["..."],
+  "prevention_tips": ["...", "..."],
+  "recovery_outlook": "what to expect and how long",
+  "urgency": "none | low | medium | high"
+}"""
 
 
 def build_user_prompt(cnn_preds: list[dict] | None, context: dict) -> str:
@@ -140,7 +187,9 @@ def build_user_prompt(cnn_preds: list[dict] | None, context: dict) -> str:
     if ctx:
         lines.append("\nWhat the owner told us:")
         lines += [f"- {k}: {v}" for k, v in ctx.items()]
-    lines.append("\nPlease analyse the photo and produce the plant_report.")
+    lines.append("\nAnalyse the photo and reply with ONLY a valid JSON object with exactly these keys "
+                 "(fill every field with real content; lists must be JSON arrays of plain strings; "
+                 "if the plant is healthy, use treatment_steps for simple care actions):\n" + JSON_TEMPLATE)
     return "\n".join(lines)
 
 
@@ -149,36 +198,31 @@ class PlantExplainer:
         self.client = anthropic.Anthropic(api_key=api_key)
         self.model = model
 
-    def analyse(self, img: Image.Image, cnn_preds: list[dict] | None, context: dict) -> dict:
+    def _ask(self, img: Image.Image, prompt: str) -> str:
         msg = self.client.messages.create(
             model=self.model,
-            max_tokens=2500,
+            max_tokens=3000,
             system=SYSTEM_PROMPT,
-            tools=[REPORT_TOOL],
-            tool_choice={"type": "auto"},  # newer models reject forced tool_choice
             messages=[{
                 "role": "user",
                 "content": [
                     {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": image_to_b64(img)}},
-                    {"type": "text", "text": build_user_prompt(cnn_preds, context)},
+                    {"type": "text", "text": prompt},
                 ],
             }],
         )
-        for block in msg.content:
-            if block.type == "tool_use" and isinstance(block.input, dict):
-                return normalize_report(block.input)
-        # Fallback: the model answered in text — pull out a JSON object if there is one.
-        text = "".join(getattr(b, "text", "") for b in msg.content)
-        match = re.search(r"\{.*\}", text, re.S)
-        if match:
-            try:
-                return normalize_report(json.loads(match.group(0)))
-            except json.JSONDecodeError:
-                pass
+        return "".join(getattr(b, "text", "") or "" for b in msg.content if getattr(b, "type", "") == "text")
+
+    def analyse(self, img: Image.Image, cnn_preds: list[dict] | None, context: dict) -> dict:
+        prompt = build_user_prompt(cnn_preds, context)
+        for _ in range(2):  # one retry if the JSON comes back malformed
+            report = parse_json_report(self._ask(img, prompt))
+            if report:
+                return normalize_report(report)
         raise RuntimeError("Plant Doctor couldn't build a report this time — please press Analyse again.")
 
     def follow_up(self, report: dict, history: list[dict], question: str) -> str:
-        system = (SYSTEM_PROMPT.split("Always respond")[0]
+        system = (SYSTEM_PROMPT.split("Respond ONLY")[0]
                   + "\nYou already produced this report for the user's plant:\n" + str(report)
                   + "\nAnswer follow-up questions briefly (under 150 words), warmly and specifically.")
         msgs = history + [{"role": "user", "content": question}]
