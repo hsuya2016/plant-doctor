@@ -73,6 +73,53 @@ REPORT_TOOL = {
 }
 
 
+LIST_FIELDS = ["why_is_it_struggling", "treatment_steps", "organic_options", "chemical_options", "prevention_tips"]
+STATUSES = {"healthy", "mild", "moderate", "severe", "unknown"}
+URGENCIES = {"none", "low", "medium", "high"}
+
+
+def _maybe_json(v):
+    if isinstance(v, str) and v.strip()[:1] in "{[":
+        try:
+            return json.loads(v)
+        except json.JSONDecodeError:
+            return v
+    return v
+
+
+def normalize_report(r: dict) -> dict:
+    """Make the report safe to display whatever shape the model returned it in."""
+    r = {k: _maybe_json(v) for k, v in (r or {}).items()}
+    w = r.get("watering")
+    if not isinstance(w, dict):
+        r["watering"] = {"frequency": str(w) if w else "Not available", "how_to_check": "", "amount_and_method": ""}
+    else:
+        r["watering"] = {k: ("" if v is None else str(v)) for k, v in w.items()}
+    for f in LIST_FIELDS:
+        v = r.get(f)
+        if v is None:
+            r[f] = []
+        elif isinstance(v, str):
+            r[f] = [ln.strip(" -•*\t0123456789.)") for ln in v.splitlines() if ln.strip(" -•*\t")] or [v]
+        elif not isinstance(v, list):
+            r[f] = [str(v)]
+        else:
+            r[f] = [str(x) for x in v]
+    for f in ("is_plant", "agrees_with_cnn"):
+        if isinstance(r.get(f), str):
+            r[f] = r[f].strip().lower() != "false"
+    r.setdefault("is_plant", True)
+    st = str(r.get("health_status", "unknown")).lower()
+    r["health_status"] = st if st in STATUSES else "unknown"
+    ug = str(r.get("urgency", "low")).lower()
+    r["urgency"] = ug if ug in URGENCIES else "low"
+    for f in ("plant_name", "scientific_name", "about_the_plant", "light_and_environment", "diagnosis",
+              "condition_summary", "recovery_outlook", "cnn_comment", "identification_confidence"):
+        if r.get(f) is not None and not isinstance(r[f], str):
+            r[f] = str(r[f])
+    return r
+
+
 def image_to_b64(img: Image.Image, max_side: int = 1024) -> str:
     img = img.convert("RGB")
     img.thumbnail((max_side, max_side))
@@ -119,13 +166,13 @@ class PlantExplainer:
         )
         for block in msg.content:
             if block.type == "tool_use" and isinstance(block.input, dict):
-                return block.input
+                return normalize_report(block.input)
         # Fallback: the model answered in text — pull out a JSON object if there is one.
         text = "".join(getattr(b, "text", "") for b in msg.content)
         match = re.search(r"\{.*\}", text, re.S)
         if match:
             try:
-                return json.loads(match.group(0))
+                return normalize_report(json.loads(match.group(0)))
             except json.JSONDecodeError:
                 pass
         raise RuntimeError("Plant Doctor couldn't build a report this time — please press Analyse again.")
