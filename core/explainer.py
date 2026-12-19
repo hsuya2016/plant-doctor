@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import base64
 import io
+import json
+import re
 
 import anthropic
 from PIL import Image
@@ -106,7 +108,7 @@ class PlantExplainer:
             max_tokens=2500,
             system=SYSTEM_PROMPT,
             tools=[REPORT_TOOL],
-            tool_choice={"type": "tool", "name": "plant_report"},
+            tool_choice={"type": "auto"},  # newer models reject forced tool_choice
             messages=[{
                 "role": "user",
                 "content": [
@@ -116,9 +118,17 @@ class PlantExplainer:
             }],
         )
         for block in msg.content:
-            if block.type == "tool_use":
+            if block.type == "tool_use" and isinstance(block.input, dict):
                 return block.input
-        raise RuntimeError("Claude did not return a report.")
+        # Fallback: the model answered in text — pull out a JSON object if there is one.
+        text = "".join(getattr(b, "text", "") for b in msg.content)
+        match = re.search(r"\{.*\}", text, re.S)
+        if match:
+            try:
+                return json.loads(match.group(0))
+            except json.JSONDecodeError:
+                pass
+        raise RuntimeError("Plant Doctor couldn't build a report this time — please press Analyse again.")
 
     def follow_up(self, report: dict, history: list[dict], question: str) -> str:
         system = (SYSTEM_PROMPT.split("Always respond")[0]
