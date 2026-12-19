@@ -1,4 +1,10 @@
-"""Generative-AI explanations with Claude (Anthropic)."""
+"""Generative-AI explanations with Claude (Anthropic).
+
+Claude is asked for a simple labelled plain-text report (KEY: value lines and "- " bullet lists).
+Plain text is far more reliable than JSON/tool calls for this model. Every answer then goes through
+`normalize_report`, which strips any stray markup tags (<item>, <parameter name="...">, <frequency>, ...)
+while KEEPING the text inside them, and moves text that leaked into the wrong section back where it belongs.
+"""
 from __future__ import annotations
 
 import base64
@@ -27,215 +33,279 @@ Rules:
   7-10 days indoors" rather than "water regularly").
 - Prefer the least-toxic treatments first (pruning, airflow, watering changes, neem/soap), then mention
   chemical options with a reminder to follow the label.
-- If the image is not a plant, set is_plant=false and keep other fields short.
-Respond ONLY with the JSON report described by the user message — no prose before or after it."""
+- If the image is not a plant, write IS_PLANT: no and keep other fields short.
+Write plain text only: never use XML, HTML, JSON, markdown headings or any <tags>."""
 
-REPORT_TOOL = {
-    "name": "plant_report",
-    "description": "Structured, friendly plant health report shown to the user.",
-    "input_schema": {
-        "type": "object",
-        "properties": {
-            "is_plant": {"type": "boolean"},
-            "plant_name": {"type": "string", "description": "Common name"},
-            "scientific_name": {"type": "string"},
-            "identification_confidence": {"type": "string", "enum": ["high", "medium", "low"]},
-            "agrees_with_cnn": {"type": "boolean", "description": "Does your assessment agree with the CNN's top prediction?"},
-            "cnn_comment": {"type": "string", "description": "One friendly sentence on how the CNN result compares to what you see."},
-            "about_the_plant": {"type": "string", "description": "2-4 friendly sentences: what it is, origin, fun fact, growth habit."},
-            "watering": {
-                "type": "object",
-                "properties": {
-                    "frequency": {"type": "string"},
-                    "how_to_check": {"type": "string"},
-                    "amount_and_method": {"type": "string"},
-                    "overwatering_signs": {"type": "string"},
-                    "underwatering_signs": {"type": "string"},
-                },
-                "required": ["frequency", "how_to_check", "amount_and_method"],
-            },
-            "light_and_environment": {"type": "string", "description": "Light, temperature, humidity, soil."},
-            "health_status": {"type": "string", "enum": ["healthy", "mild", "moderate", "severe", "unknown"]},
-            "diagnosis": {"type": "string", "description": "Name of the disease/problem, or 'Healthy'."},
-            "condition_summary": {"type": "string", "description": "2-3 sentences describing what is visible on the leaf and what it means."},
-            "why_is_it_struggling": {"type": "array", "items": {"type": "string"}, "description": "Likely causes, most likely first."},
-            "treatment_steps": {"type": "array", "items": {"type": "string"}, "description": "Ordered, concrete steps to cure/manage it."},
-            "organic_options": {"type": "array", "items": {"type": "string"}},
-            "chemical_options": {"type": "array", "items": {"type": "string"}},
-            "prevention_tips": {"type": "array", "items": {"type": "string"}},
-            "recovery_outlook": {"type": "string", "description": "What to expect and how long recovery takes."},
-            "urgency": {"type": "string", "enum": ["none", "low", "medium", "high"]},
-        },
-        "required": ["is_plant", "plant_name", "identification_confidence", "about_the_plant", "watering",
-                     "health_status", "diagnosis", "condition_summary", "why_is_it_struggling",
-                     "treatment_steps", "prevention_tips", "urgency"],
-    },
+# label in the model's answer -> field name in the report
+SCALAR_LABELS = {
+    "IS_PLANT": "is_plant", "PLANT_NAME": "plant_name", "SCIENTIFIC_NAME": "scientific_name",
+    "IDENTIFICATION_CONFIDENCE": "identification_confidence", "AGREES_WITH_CNN": "agrees_with_cnn",
+    "CNN_COMMENT": "cnn_comment", "ABOUT_THE_PLANT": "about_the_plant",
+    "WATERING_FREQUENCY": "frequency", "WATERING_HOW_TO_CHECK": "how_to_check",
+    "WATERING_AMOUNT_AND_METHOD": "amount_and_method", "OVERWATERING_SIGNS": "overwatering_signs",
+    "UNDERWATERING_SIGNS": "underwatering_signs", "LIGHT_AND_ENVIRONMENT": "light_and_environment",
+    "HEALTH_STATUS": "health_status", "DIAGNOSIS": "diagnosis", "CONDITION_SUMMARY": "condition_summary",
+    "RECOVERY_OUTLOOK": "recovery_outlook", "URGENCY": "urgency",
 }
-
-
+LIST_LABELS = {
+    "WHY_IS_IT_STRUGGLING": "why_is_it_struggling", "TREATMENT_STEPS": "treatment_steps",
+    "ORGANIC_OPTIONS": "organic_options", "CHEMICAL_OPTIONS": "chemical_options",
+    "PREVENTION_TIPS": "prevention_tips",
+}
 WATERING_KEYS = ["frequency", "how_to_check", "amount_and_method", "overwatering_signs", "underwatering_signs"]
-LIST_FIELDS = ["why_is_it_struggling", "treatment_steps", "organic_options", "chemical_options", "prevention_tips"]
+LIST_FIELDS = list(LIST_LABELS.values())
+TEXT_FIELDS = ["plant_name", "scientific_name", "identification_confidence", "cnn_comment", "about_the_plant",
+               "light_and_environment", "health_status", "diagnosis", "condition_summary", "recovery_outlook", "urgency"]
+ALL_FIELDS = set(TEXT_FIELDS) | set(LIST_FIELDS) | set(WATERING_KEYS) | {"is_plant", "agrees_with_cnn", "watering"}
 STATUSES = {"healthy", "mild", "moderate", "severe", "unknown"}
 URGENCIES = {"none", "low", "medium", "high"}
 
+REPORT_FORMAT = """PLANT_NAME: common name
+SCIENTIFIC_NAME: Latin name
+IS_PLANT: yes or no
+IDENTIFICATION_CONFIDENCE: high, medium or low
+AGREES_WITH_CNN: yes or no (write "n/a" if there was no CNN prediction)
+CNN_COMMENT: one friendly sentence comparing the CNN result with what you see (or "n/a")
+ABOUT_THE_PLANT: 2-4 friendly sentences
+WATERING_FREQUENCY: how often, with numbers
+WATERING_HOW_TO_CHECK: how to tell it needs water
+WATERING_AMOUNT_AND_METHOD: how much and how to water
+OVERWATERING_SIGNS: what too much water looks like
+UNDERWATERING_SIGNS: what too little water looks like
+LIGHT_AND_ENVIRONMENT: light, temperature, humidity, soil
+HEALTH_STATUS: healthy, mild, moderate, severe or unknown
+DIAGNOSIS: disease/problem name, or Healthy
+CONDITION_SUMMARY: 2-3 sentences on what is visible and what it means
+WHY_IS_IT_STRUGGLING:
+- most likely cause
+- next cause
+TREATMENT_STEPS:
+- step one
+- step two
+- step three
+ORGANIC_OPTIONS:
+- option
+CHEMICAL_OPTIONS:
+- option (or "- None needed")
+PREVENTION_TIPS:
+- tip
+- tip
+RECOVERY_OUTLOOK: what to expect and how long
+URGENCY: none, low, medium or high"""
 
-def _maybe_json(v):
-    if isinstance(v, str) and v.strip()[:1] in "{[":
-        try:
-            return json.loads(v)
-        except json.JSONDecodeError:
-            return v
-    return v
-
-
-def _from_tagged_text(text: str) -> dict | None:
-    """Rebuild a report when the model answers with <parameter name="..."> tags instead of JSON."""
-    if "<parameter name=" not in text:
-        return None
-    names = ["is_plant", "plant_name", "scientific_name", "identification_confidence", "agrees_with_cnn", "cnn_comment",
-             "about_the_plant", "light_and_environment", "health_status", "diagnosis", "condition_summary",
-             "recovery_outlook", "urgency", *LIST_FIELDS]
-    data = {n: _section(text, n) for n in names}
-    data["watering"] = {k: _section(text, k) for k in WATERING_KEYS}
-    data = {k: v for k, v in data.items() if v}
-    return data if data.get("plant_name") or data.get("condition_summary") else None
-
-
-def parse_json_report(text: str) -> dict | None:
-    text = (text or "").strip()
-    text = re.sub(r"^```(?:json)?|```$", "", text, flags=re.M).strip()
-    start, end = text.find("{"), text.rfind("}")
-    if start != -1 and end > start:
-        try:
-            data = json.loads(text[start:end + 1], strict=False)  # strict=False tolerates raw newlines in strings
-            if isinstance(data, dict):
-                return data
-        except json.JSONDecodeError:
-            pass
-    return _from_tagged_text(text)
-
-
-TAG_RE = re.compile(r"</?[A-Za-z_][\w-]*(?:\s[^>]*)?>")
-
-
-def _strip_tags(x: str) -> str:
-    return TAG_RE.sub("", x).replace("__placeholder__", "").strip().strip('"').strip()
+# ---------------------------------------------------------------- cleaning helpers
+# Any markup tag: <item>, </item>, <parameter name="0">, </why_is_it_struggling>, <frequency>, <invoke ...> ...
+# Requires a letter or "/" right after "<", so "<2 cm" or "a < b" are left alone.
+TAG_RE = re.compile(r"</?[A-Za-z_][\w:.-]*(?:\s[^<>]*)?/?>")
+FIELD_MARKER_RE = re.compile(r'<parameter\s+name\s*=\s*"([^"]*)"\s*>')
+BULLET_RE = re.compile(r"^\s*(?:[-•*·]+|\d+[.)])\s+")
 
 
-def _own_part(text: str, field: str | None = None) -> str:
-    """Cut off anything that leaked in from the next field (e.g. '<parameter name=\"treatment_steps\">')."""
-    cuts = [i for i in (text.find("<parameter name="), text.find(f"</{field}>") if field else -1) if i != -1]
-    return text[: min(cuts)] if cuts else text
+def strip_tags(text) -> str:
+    """Remove every markup tag but keep the words; tidy whitespace."""
+    if text is None:
+        return ""
+    t = TAG_RE.sub(" ", str(text)).replace("__placeholder__", " ")
+    t = re.sub(r"[ \t]+", " ", t)
+    t = re.sub(r"\s*\n\s*", "\n", t).strip()
+    return t.strip('"').strip()
 
 
-def _clean(x, field: str | None = None) -> str:
-    x = "" if x is None else str(x)
-    return _strip_tags(_own_part(x, field))
+def to_items(text) -> list[str]:
+    """Split text into bullet items. Tags such as <item> or <parameter name="0"> act as separators."""
+    if text is None:
+        return []
+    t = TAG_RE.sub("\n", str(text))
+    items = []
+    for line in t.splitlines():
+        line = BULLET_RE.sub("", line).strip().strip('"').strip()
+        line = line.replace("__placeholder__", "").strip()
+        if line and line not in {"-", "n/a", "N/A"}:
+            items.append(line)
+    return items
 
 
-def _section(combined: str, name: str) -> str:
-    m = re.search(r'<parameter name="' + re.escape(name) + r'">(.*?)(?=</parameter>|<parameter name=|</invoke>|\Z)', combined, re.S)
-    return m.group(1) if m else ""
+def _redistribute(r: dict) -> dict:
+    """Text after <parameter name="treatment_steps"> (a real field name) belongs to that field, not this one."""
+    moved: dict[str, list[str]] = {}
 
+    def split_value(v: str) -> str:
+        parts = FIELD_MARKER_RE.split(v)  # [before, name1, after1, name2, after2, ...]
+        keep = [parts[0]]
+        for name, chunk in zip(parts[1::2], parts[2::2]):
+            if name in ALL_FIELDS and name != "watering":
+                moved.setdefault(name, []).append(chunk)
+            else:  # "0", "1", "__placeholder__" ... just a separator
+                keep.append("\n" + chunk)
+        return "".join(keep)
 
-def _items(text: str) -> list[str]:
-    found = re.findall(r"<item>(.*?)</item>", text, re.S)
-    if not found:
-        found = [ln.strip(" -•*\t0123456789.)") for ln in text.splitlines()]
-    return [c for c in (_strip_tags(f) for f in found) if c]
+    def walk(v):
+        if isinstance(v, str):
+            return split_value(v)
+        if isinstance(v, list):
+            # A list whose entries contain a real field marker must be handled as ONE text, because the
+            # entries after the marker belong to the other field.
+            flat = [x for x in v if isinstance(x, str)]
+            if len(flat) == len(v) and any(m in ALL_FIELDS for x in flat for m in FIELD_MARKER_RE.findall(x)):
+                return split_value("\n".join(flat))
+            return [walk(x) for x in v]
+        if isinstance(v, dict):
+            return {k: walk(x) for k, x in v.items()}
+        return v
 
-
-def _all_strings(v) -> list[str]:
-    if isinstance(v, dict):
-        return [s for x in v.values() for s in _all_strings(x)]
-    if isinstance(v, list):
-        return [s for x in v for s in _all_strings(x)]
-    return [v] if isinstance(v, str) else []
-
-
-def normalize_report(r: dict) -> dict:
-    """Make the report safe and clean to display whatever shape the model returned it in."""
-    r = {k: _maybe_json(v) for k, v in (r or {}).items()}
-    combined = "\n".join(_all_strings(r))
-    garbled = "<parameter" in combined or "<item>" in combined
-
-    w = r.get("watering")
-    if not isinstance(w, dict):
-        w = {"frequency": str(w) if w else ""}
-    sub = {}
-    for k in WATERING_KEYS:
-        val = _clean(w.get(k), k)
-        if not val and garbled:
-            val = _strip_tags(_section(combined, k))
-        sub[k] = val
-    r["watering"] = sub
-
-    for f in LIST_FIELDS:
-        v = r.get(f)
-        if v is None:
-            v = []
-        elif isinstance(v, str):
-            v = [v]
-        elif not isinstance(v, list):
-            v = [str(v)]
-        joined = _own_part("\n".join(str(x) for x in v), f)
-        vals = _items(joined)
-        if not vals and garbled:
-            vals = _items(_section(combined, f))
-        r[f] = vals
-
-    for f in ("is_plant", "agrees_with_cnn"):
-        if isinstance(r.get(f), str):
-            r[f] = r[f].strip().lower() != "false"
-    r.setdefault("is_plant", True)
-    st = _clean(r.get("health_status", "unknown")).lower()
-    r["health_status"] = st if st in STATUSES else "unknown"
-    ug = _clean(r.get("urgency", "low")).lower()
-    r["urgency"] = ug if ug in URGENCIES else "low"
-    for f in ("plant_name", "scientific_name", "about_the_plant", "light_and_environment", "diagnosis",
-              "condition_summary", "recovery_outlook", "cnn_comment", "identification_confidence"):
-        val = _clean(r.get(f), f)
-        if not val and garbled:
-            val = _strip_tags(_section(combined, f))
-        r[f] = val
+    r = {k: walk(v) for k, v in r.items()}
+    for name, chunks in moved.items():
+        if name in WATERING_KEYS:
+            w = r.setdefault("watering", {}) if isinstance(r.get("watering"), dict) else {}
+            r["watering"] = w
+            if not strip_tags(w.get(name)):
+                w[name] = "\n".join(chunks)
+        elif name in LIST_FIELDS:
+            existing = r.get(name)
+            existing_items = to_items("\n".join(existing) if isinstance(existing, list) else existing)
+            if not existing_items:
+                r[name] = chunks
+            else:
+                r[name] = (existing if isinstance(existing, list) else [existing]) + chunks
+        elif not strip_tags(r.get(name)):
+            r[name] = "\n".join(chunks)
     return r
 
 
+def _deep_strip(v):
+    if isinstance(v, str):
+        return strip_tags(v)
+    if isinstance(v, list):
+        return [_deep_strip(x) for x in v]
+    if isinstance(v, dict):
+        return {k: _deep_strip(x) for k, x in v.items()}
+    return v
+
+
+def _yes(v, default=True) -> bool:
+    if isinstance(v, bool):
+        return v
+    s = strip_tags(v).lower()
+    if not s or s.startswith("n/a"):
+        return default
+    return not s.startswith(("no", "false"))
+
+
+def normalize_report(r: dict) -> dict:
+    """Return a clean report: every field present, right type, no markup anywhere."""
+    r = dict(r or {})
+    for k, v in list(r.items()):  # JSON-in-a-string
+        if isinstance(v, str) and v.strip()[:1] in "{[":
+            try:
+                r[k] = json.loads(v, strict=False)
+            except json.JSONDecodeError:
+                pass
+    r = _redistribute(r)
+
+    out: dict = {}
+    w = r.get("watering")
+    if not isinstance(w, dict):
+        w = {"frequency": w} if w else {}
+    for k in WATERING_KEYS:
+        w.setdefault(k, r.get(k))
+    out["watering"] = {k: " ".join(strip_tags(w.get(k)).split("\n")) for k in WATERING_KEYS}
+
+    for f in LIST_FIELDS:
+        v = r.get(f)
+        if isinstance(v, list):
+            items = [i for x in v for i in to_items(x)]
+        else:
+            items = to_items(v)
+        out[f] = [i for i in items if i.lower() not in {"none", "n/a"}] or ([] if f != "chemical_options" else [])
+        if f == "chemical_options" and not out[f] and any(i.lower() == "none" for i in items):
+            out[f] = ["None needed"]
+
+    for f in TEXT_FIELDS:
+        out[f] = " ".join(strip_tags(r.get(f)).split("\n"))
+    if out["cnn_comment"].lower().startswith("n/a"):
+        out["cnn_comment"] = ""
+
+    out["is_plant"] = _yes(r.get("is_plant"), True)
+    out["agrees_with_cnn"] = _yes(r.get("agrees_with_cnn"), True)
+    st = out["health_status"].lower().split()[0] if out["health_status"] else "unknown"
+    out["health_status"] = st if st in STATUSES else "unknown"
+    ug = out["urgency"].lower().split()[0] if out["urgency"] else "low"
+    out["urgency"] = ug if ug in URGENCIES else "low"
+    if out["identification_confidence"]:
+        ic = out["identification_confidence"].lower().split()[0]
+        out["identification_confidence"] = ic if ic in {"high", "medium", "low"} else out["identification_confidence"]
+    return _deep_strip(out)  # final safety net: nothing tag-like can survive
+
+
+# ---------------------------------------------------------------- parsing the model's answer
+LABEL_LINE_RE = re.compile(r"^\s*[*#\s]*([A-Za-z][A-Za-z_ ]{2,}?)\s*\**\s*:\s*\**\s*(.*)$")
+
+
+def parse_labelled(text: str) -> dict | None:
+    """Parse 'KEY: value' lines and '- bullet' lists."""
+    data: dict = {}
+    current = None
+    buf: list[str] = []
+
+    def flush():
+        if current is None:
+            return
+        field, is_list = current
+        joined = "\n".join(buf).strip()
+        if field in WATERING_KEYS:
+            data.setdefault("watering", {})[field] = joined
+        else:
+            data[field] = joined
+    for raw in (text or "").splitlines():
+        m = LABEL_LINE_RE.match(TAG_RE.sub("", raw))
+        key = m.group(1).strip().upper().replace(" ", "_") if m else None
+        if key in SCALAR_LABELS or key in LIST_LABELS:
+            flush()
+            current = (SCALAR_LABELS[key], False) if key in SCALAR_LABELS else (LIST_LABELS[key], True)
+            buf = [m.group(2)] if m.group(2).strip() else []
+        elif current is not None:
+            buf.append(raw)
+    flush()
+    return data if (data.get("plant_name") or data.get("condition_summary") or data.get("diagnosis")) else None
+
+
+def parse_json_report(text: str) -> dict | None:
+    t = re.sub(r"^```(?:json)?|```$", "", (text or "").strip(), flags=re.M).strip()
+    start, end = t.find("{"), t.rfind("}")
+    if start != -1 and end > start:
+        try:
+            data = json.loads(t[start:end + 1], strict=False)
+            return data if isinstance(data, dict) else None
+        except json.JSONDecodeError:
+            return None
+    return None
+
+
+def _from_tagged_text(text: str) -> dict | None:
+    """Rebuild a report when the answer is made of <parameter name="field">...</parameter> blocks."""
+    if "<parameter" not in (text or ""):
+        return None
+    data = _redistribute({"_": "<parameter name=\"_\">" + text})
+    data.pop("_", None)
+    return data if (data.get("plant_name") or data.get("condition_summary")) else None
+
+
+def parse_report(text: str) -> dict | None:
+    """Try every format the model might use; the first one that yields a report wins."""
+    for parser in (parse_labelled, parse_json_report, _from_tagged_text):
+        data = parser(text)
+        if data:
+            return normalize_report(data)
+    return None
+
+
+# ---------------------------------------------------------------- API
 def image_to_b64(img: Image.Image, max_side: int = 1024) -> str:
     img = img.convert("RGB")
     img.thumbnail((max_side, max_side))
     buf = io.BytesIO()
     img.save(buf, format="JPEG", quality=88)
     return base64.standard_b64encode(buf.getvalue()).decode()
-
-
-JSON_TEMPLATE = """{
-  "is_plant": true,
-  "plant_name": "common name",
-  "scientific_name": "Latin name",
-  "identification_confidence": "high | medium | low",
-  "agrees_with_cnn": true,
-  "cnn_comment": "one friendly sentence comparing the CNN result with what you see (or empty)",
-  "about_the_plant": "2-4 friendly sentences",
-  "watering": {
-    "frequency": "how often, with numbers",
-    "how_to_check": "how to tell it needs water",
-    "amount_and_method": "how much and how to water",
-    "overwatering_signs": "...",
-    "underwatering_signs": "..."
-  },
-  "light_and_environment": "light, temperature, humidity, soil",
-  "health_status": "healthy | mild | moderate | severe | unknown",
-  "diagnosis": "disease/problem name, or Healthy",
-  "condition_summary": "2-3 sentences on what is visible and what it means",
-  "why_is_it_struggling": ["most likely cause", "next cause"],
-  "treatment_steps": ["step 1", "step 2", "step 3"],
-  "organic_options": ["..."],
-  "chemical_options": ["..."],
-  "prevention_tips": ["...", "..."],
-  "recovery_outlook": "what to expect and how long",
-  "urgency": "none | low | medium | high"
-}"""
 
 
 def build_user_prompt(cnn_preds: list[dict] | None, context: dict) -> str:
@@ -250,10 +320,10 @@ def build_user_prompt(cnn_preds: list[dict] | None, context: dict) -> str:
     if ctx:
         lines.append("\nWhat the owner told us:")
         lines += [f"- {k}: {v}" for k, v in ctx.items()]
-    lines.append("\nAnalyse the photo and reply with ONLY a valid JSON object with exactly these keys "
-                 "(fill every field with real content; lists must be JSON arrays of plain strings; "
-                 "never use XML, HTML or <item>/<parameter> tags; "
-                 "if the plant is healthy, use treatment_steps for simple care actions):\n" + JSON_TEMPLATE)
+    lines.append(
+        "\nAnalyse the photo and reply in EXACTLY this plain-text format: every label in capitals followed by a colon, "
+        "list items on their own lines starting with \"- \". Fill every field with real content. If the plant is healthy, "
+        "use TREATMENT_STEPS for simple care actions. Plain text only, no tags, no JSON, no markdown.\n\n" + REPORT_FORMAT)
     return "\n".join(lines)
 
 
@@ -279,16 +349,18 @@ class PlantExplainer:
 
     def analyse(self, img: Image.Image, cnn_preds: list[dict] | None, context: dict) -> dict:
         prompt = build_user_prompt(cnn_preds, context)
-        for _ in range(2):  # one retry if the JSON comes back malformed
-            report = parse_json_report(self._ask(img, prompt))
+        for _ in range(2):  # one retry if the answer can't be read
+            report = parse_report(self._ask(img, prompt))
             if report:
-                return normalize_report(report)
+                return report
         raise RuntimeError("Plant Doctor couldn't build a report this time — please press Analyse again.")
 
     def follow_up(self, report: dict, history: list[dict], question: str) -> str:
-        system = (SYSTEM_PROMPT.split("Respond ONLY")[0]
-                  + "\nYou already produced this report for the user's plant:\n" + str(report)
-                  + "\nAnswer follow-up questions briefly (under 150 words), warmly and specifically.")
+        system = (SYSTEM_PROMPT.split("Write plain text only")[0]
+                  + "\nYou already produced this report for the user's plant:\n" + json.dumps(report, ensure_ascii=False)
+                  + "\nAnswer follow-up questions briefly (under 150 words), warmly and specifically. "
+                    "Plain text only, no tags.")
         msgs = history + [{"role": "user", "content": question}]
         msg = self.client.messages.create(model=self.model, max_tokens=600, system=system, messages=msgs)
-        return "".join(b.text for b in msg.content if b.type == "text")
+        text = "".join(getattr(b, "text", "") or "" for b in msg.content if getattr(b, "type", "") == "text")
+        return strip_tags(text) or "Sorry, I couldn't answer that — please try asking again."
